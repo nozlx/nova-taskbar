@@ -22,12 +22,13 @@ static class Program
     {
         bool first;
         using (new Mutex(true, "NovaTaskbar_einmal", out first))
+        using (EventWaitHandle open = new EventWaitHandle(false, EventResetMode.AutoReset, "NovaTaskbar_oeffnen"))
         {
-            if (!first) { MessageBox.Show("Nova Taskbar läuft schon. Du findest es unten rechts neben der Uhr.", "Nova Taskbar"); return; }
+            if (!first) { open.Set(); return; } // läuft schon: dort die Einstellungen öffnen
             Win.SetProcessDPIAware();
             Application.EnableVisualStyles();
             bool quiet = args.Length > 0 && args[0] == "/leise";
-            using (NovaApp app = new NovaApp(!quiet)) Application.Run(app);
+            using (NovaApp app = new NovaApp(!quiet, open)) Application.Run(app);
         }
     }
 }
@@ -81,6 +82,22 @@ class Look
     public int Round = 100, Border = 2, Glow = 60, Clear = 12;
     public bool Split = true, Moving = true;
 
+    static DateTime seen;
+
+    // Hat ein anderes Programm (zum Beispiel Aura) die Einstellungen geändert?
+    public bool Refresh()
+    {
+        try
+        {
+            DateTime now = File.GetLastWriteTimeUtc(FilePath);
+            if (!File.Exists(FilePath) || now == seen) return false;
+            Look l = Load();
+            Colors = l.Colors; Round = l.Round; Border = l.Border; Glow = l.Glow; Clear = l.Clear; Split = l.Split; Moving = l.Moving;
+            return true;
+        }
+        catch (Exception) { return false; } // Datei wird gerade geschrieben: gleich nochmal
+    }
+
     static string FilePath { get { return Path.Combine(Application.StartupPath, "Einstellungen.txt"); } }
 
     public static Look Load()
@@ -88,6 +105,7 @@ class Look
         Look l = new Look();
         try
         {
+            seen = File.GetLastWriteTimeUtc(FilePath);
             foreach (string line in File.ReadAllLines(FilePath))
             {
                 string[] p = line.Split('=');
@@ -115,6 +133,7 @@ class Look
             File.WriteAllLines(FilePath, new string[] {
                 "Farbe1=" + Colors[0], "Farbe2=" + Colors[1], "Farbe3=" + Colors[2], "Rundung=" + Round, "Rand=" + Border,
                 "Leuchten=" + Glow, "Durchsichtig=" + Clear, "Einzeln=" + (Split ? 1 : 0), "Bewegung=" + (Moving ? 1 : 0) });
+            seen = File.GetLastWriteTimeUtc(FilePath);
         }
         catch (Exception) { } // Ordner schreibgeschützt: gilt dann nur bis zum Beenden
     }
@@ -146,8 +165,9 @@ class NovaApp : ApplicationContext
     readonly Thread finder;
     volatile bool stop;
     SettingsForm window;
+    int ticks;
 
-    public NovaApp(bool showWindow)
+    public NovaApp(bool showWindow, EventWaitHandle open)
     {
         tray.ContextMenuStrip = new ContextMenuStrip();
         tray.ContextMenuStrip.Items.Add("Anpassen", null, delegate { ShowSettings(); });
@@ -164,7 +184,19 @@ class NovaApp : ApplicationContext
         finder.Start();
 
         timer.Interval = 66;
-        timer.Tick += delegate { bar.Update(look); glow.Render(bar, look); };
+        timer.Tick += delegate
+        {
+            if (open.WaitOne(0)) ShowSettings();
+            if (++ticks % 15 == 0 && look.Refresh() && window != null && !window.IsDisposed)
+            {
+                // Fenster mit den neuen Werten neu aufbauen
+                bool shown = window.Visible;
+                window.Dispose();
+                if (shown) ShowSettings();
+            }
+            bar.Update(look);
+            glow.Render(bar, look);
+        };
         timer.Start();
         if (showWindow) ShowSettings();
     }
