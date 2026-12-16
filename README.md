@@ -1,6 +1,8 @@
 # Nova Taskbar
 
-Macht aus deiner Windows-11-Taskleiste leuchtende Pillen, im Look vom [Nova-Browser](https://github.com/nozlx/nova-browser).
+Macht aus deiner Windows-11-Taskleiste schwebende Pillen aus Glas, mit Chromkante, weichem Licht und wandernden Reflexen.
+
+Hinter der Leiste siehst du deinen Hintergrund wie durch Milchglas. Das Licht kommt von oben und läuft langsam über die Kante wie über poliertes Metall. Gehört zur selben Familie wie der [Nova-Browser](https://github.com/nozlx/nova-browser). Mit [Aura](https://github.com/nozlx/aura) holt sie sich die Farben direkt aus deinem Hintergrundbild.
 
 ## Was du anpassen kannst
 

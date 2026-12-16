@@ -79,7 +79,7 @@ class Look
     };
 
     public int[] Colors = (int[])Themes[0].Clone();
-    public int Round = 100, Border = 2, Glow = 60, Clear = 12;
+    public int Round = 100, Border = 2, Glow = 60, Clear = 18;
     public bool Split = true, Moving = true;
 
     static DateTime seen;
@@ -401,12 +401,22 @@ class Bar
     }
 }
 
-// Ein durchklickbares Fenster direkt hinter der Taskleiste. Es malt Rand und Leuchten.
+// Ein durchklickbares Fenster direkt hinter der Taskleiste. Es malt Glas, Kante und Lichtschein.
+// Die Taskleiste selbst liegt leicht durchsichtig darüber, deshalb bleiben Symbole und Text klar.
 class Glow : Form
 {
-    const int Above = 16;
+    const int Above = 36;
     readonly Stopwatch clock = Stopwatch.StartNew();
-    string last = "";
+    readonly string wallFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft\\Windows\\Themes\\TranscodedWallpaper");
+    string shape = "", drawn = "";
+    DateTime wallTime;
+    int frames;
+
+    // Einmal pro Form berechnet, danach pro Bild nur noch eingefärbt
+    int w, h;
+    float[] shine, edge, top; // Schein außen, Kante, wie stark das Licht von oben trifft
+    int[] glass;              // unscharfer Hintergrund im Inneren, 0 = außen
+    int[] pixels;
 
     public Glow()
     {
@@ -430,44 +440,163 @@ class Glow : Form
 
     public void Render(Bar bar, Look look)
     {
-        if (!bar.Visible) { if (Visible) Hide(); last = ""; return; }
+        if (!bar.Visible) { if (Visible) Hide(); drawn = ""; return; }
         if (!Visible) Show();
         // Immer genau hinter der Taskleiste bleiben
         Win.SetWindowPos(Handle, bar.Handle, 0, 0, 0, 0, 0x1 | 0x2 | 0x10);
 
-        int w = bar.Place.Right - bar.Place.Left, h = bar.Place.Bottom - bar.Place.Top;
-        string now = bar.Place.Left + "," + bar.Place.Top + "," + w + "," + h + "," + bar.Edge + "," + bar.Radius + "," + look.Glow + "," + look.Border
-                   + "," + look.Colors[0] + "," + look.Colors[1] + "," + look.Colors[2];
+        string now = bar.Place.Left + "," + bar.Place.Top + "," + bar.Place.Right + "," + bar.Place.Bottom + "," + bar.Edge + "," + bar.Radius + "," + look.Border;
         foreach (int[] p in bar.Pills) now += "," + p[0] + "," + p[1];
-        if (!look.Moving && now == last) return;
-        last = now;
-
-        float shift = look.Moving ? (float)(clock.Elapsed.TotalSeconds * 45 % 1400) : 0;
-        using (Bitmap b = new Bitmap(w, h + Above, PixelFormat.Format32bppPArgb))
+        DateTime time = frames++ % 15 == 0 ? File.GetLastWriteTimeUtc(wallFile) : wallTime;
+        if (now != shape || time != wallTime)
         {
-            using (Graphics g = Graphics.FromImage(b))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                foreach (int[] p in bar.Pills)
-                {
-                    RectangleF r = new RectangleF(p[0], bar.Edge + Above, p[1] - p[0], h - 2 * bar.Edge);
-                    if (look.Glow > 0)
-                        using (GraphicsPath path = Shapes.Pill(r, bar.Radius))
-                        using (Brush soft = look.Brush(700, shift, 4 + look.Glow * 26 / 100))
-                            for (int i = 1; i <= 7; i++)
-                                using (Pen pen = new Pen(soft, look.Border * 2 + i * 3.4f))
-                                {
-                                    pen.LineJoin = LineJoin.Round;
-                                    g.DrawPath(pen, path);
-                                }
-                    r.Inflate(look.Border, look.Border);
-                    using (GraphicsPath path = Shapes.Pill(r, bar.Radius + look.Border))
-                    using (Brush full = look.Brush(700, shift, 255)) g.FillPath(full, path);
-                }
-            }
+            shape = now;
+            wallTime = time;
+            Prepare(bar, look);
+            drawn = "";
+        }
+        string colors = look.Glow + "," + look.Clear + "," + look.Colors[0] + "," + look.Colors[1] + "," + look.Colors[2];
+        if (!look.Moving && colors == drawn) return;
+        drawn = colors;
+        Shade(look, look.Moving ? clock.Elapsed.TotalSeconds : 3);
+        using (Bitmap b = new Bitmap(w, h, PixelFormat.Format32bppPArgb))
+        {
+            BitmapData d = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+            Marshal.Copy(pixels, 0, d.Scan0, pixels.Length);
+            b.UnlockBits(d);
             Present(b, bar.Place.Left, bar.Place.Top - Above);
         }
     }
+
+    // Abstand zum Rand einer Pille: innen negativ, außen positiv
+    static double Distance(double x, double y, int[] pill, double y0, double y1, double r)
+    {
+        double cx = (pill[0] + pill[1]) / 2.0, cy = (y0 + y1) / 2, qx = Math.Abs(x - cx) - (pill[1] - pill[0]) / 2.0 + r, qy = Math.Abs(y - cy) - (y1 - y0) / 2 + r;
+        double ox = Math.Max(qx, 0), oy = Math.Max(qy, 0);
+        return Math.Sqrt(ox * ox + oy * oy) + Math.Min(Math.Max(qx, qy), 0) - r;
+    }
+
+    void Prepare(Bar bar, Look look)
+    {
+        w = bar.Place.Right - bar.Place.Left;
+        int barHeight = bar.Place.Bottom - bar.Place.Top;
+        h = barHeight + Above;
+        shine = new float[w * h]; edge = new float[w * h]; top = new float[w * h];
+        glass = new int[w * h]; pixels = new int[w * h];
+        double y0 = Above + bar.Edge, y1 = Above + barHeight - bar.Edge, line = look.Border;
+        int[] wall = Wall(bar);
+        for (int y = 0; y < h; y++)
+        {
+            double fade = Math.Min(1, y / 12.0); // nach oben weich auslaufen
+            double up = 1 - Math.Max(0, Math.Min(1, (y - y0) / (y1 - y0)));
+            for (int x = 0; x < w; x++)
+            {
+                double d = double.MaxValue;
+                foreach (int[] p in bar.Pills)
+                    if (x > p[0] - 70 && x < p[1] + 70) d = Math.Min(d, Distance(x + 0.5, y + 0.5, p, y0, y1, bar.Radius));
+                if (d > 60) continue;
+                int i = y * w + x;
+                top[i] = (float)(0.22 + 0.78 * up * up);
+                double o = Math.Max(0, d - line);
+                if (d > line - 0.5) shine[i] = (float)(fade * (0.5 * Math.Exp(-o / 4.5) + 0.3 * Math.Exp(-o / 13)));
+                // Kante: außen geglättet, nach innen noch ein kurzer Lichtsaum
+                double outer = Math.Max(0, Math.Min(1, line - d + 0.5));
+                edge[i] = (float)(d > 0 ? outer : line > 0 ? Math.Max(0.0, Math.Exp(d / 2.6) * 0.75) : 0);
+                if (d < 1) glass[i] = wall[i] | unchecked((int)0xFF000000);
+            }
+        }
+    }
+
+    // Der Teil vom Hintergrundbild, der hinter der Taskleiste liegt, unscharf wie durch Milchglas
+    int[] Wall(Bar bar)
+    {
+        int[] px = new int[w * h];
+        try
+        {
+            Rectangle s = Screen.PrimaryScreen.Bounds;
+            using (MemoryStream ms = new MemoryStream(File.ReadAllBytes(wallFile)))
+            using (Image img = Image.FromStream(ms))
+            using (Bitmap small = new Bitmap(Math.Max(1, w / 7), Math.Max(1, h / 7), PixelFormat.Format24bppRgb))
+            using (Bitmap full = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            using (ImageAttributes wrap = new ImageAttributes())
+            {
+                wrap.SetWrapMode(WrapMode.TileFlipXY);
+                float k = Math.Max(s.Width / (float)img.Width, s.Height / (float)img.Height);
+                RectangleF from = new RectangleF((bar.Place.Left - s.Left + (img.Width * k - s.Width) / 2) / k, (bar.Place.Top - Above - s.Top + (img.Height * k - s.Height) / 2) / k, w / k, h / k);
+                using (Graphics g = Graphics.FromImage(small))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.DrawImage(img, new Rectangle(0, 0, small.Width, small.Height), from.X, from.Y, from.Width, from.Height, GraphicsUnit.Pixel, wrap);
+                }
+                using (Graphics g = Graphics.FromImage(full))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                    g.DrawImage(small, new Rectangle(0, 0, w, h), 0, 0, small.Width, small.Height, GraphicsUnit.Pixel, wrap);
+                }
+                BitmapData d = full.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                Marshal.Copy(d.Scan0, px, 0, px.Length);
+                full.UnlockBits(d);
+            }
+        }
+        catch (Exception) { } // kein Bild lesbar: dann eben dunkles Glas
+        return px;
+    }
+
+    void Shade(Look look, double time)
+    {
+        // Farbe und Licht hängen nur von x ab, das spart viel Rechenzeit
+        float[] cr = new float[w], cg = new float[w], cb = new float[w], spot = new float[w];
+        for (int x = 0; x < w; x++)
+        {
+            double t = (x + time * 26) / 900 % 2;
+            if (t > 1) t = 2 - t;
+            int a = t < 0.5 ? look.Colors[0] : look.Colors[1], b = t < 0.5 ? look.Colors[1] : look.Colors[2];
+            double k = t < 0.5 ? t * 2 : t * 2 - 1;
+            k = k * k * (3 - 2 * k);
+            cr[x] = (float)((a >> 16 & 255) * (1 - k) + (b >> 16 & 255) * k);
+            cg[x] = (float)((a >> 8 & 255) * (1 - k) + (b >> 8 & 255) * k);
+            cb[x] = (float)((a & 255) * (1 - k) + (b & 255) * k);
+            // Zwei Lichtreflexe wandern langsam über die Leiste wie über poliertes Metall
+            double s1 = Math.Cos((x - time * 70) / 260.0), s2 = Math.Cos((x + time * 38) / 410.0 + 1);
+            spot[x] = (float)(Math.Pow(Math.Max(0, s1), 24) + 0.55 * Math.Pow(Math.Max(0, s2), 60));
+        }
+        float strong = look.Glow / 100f, behind = Math.Max(0.06f, look.Clear / 100f);
+        for (int y = 0; y < h; y++)
+        {
+            float sheen = Math.Max(0, 1 - Math.Abs(y - Above - 9) / 13f); // heller Streifen oben im Glas
+            for (int x = 0; x < w; x++)
+            {
+                int i = y * w + x;
+                float e = edge[i], s = shine[i];
+                if (e == 0 && s == 0 && glass[i] == 0) { pixels[i] = 0; continue; }
+                float light = top[i], white = spot[x], r, g, b, alpha;
+                if (glass[i] != 0)
+                {
+                    // Die Taskleiste verdunkelt alles dahinter, deshalb hier entsprechend kräftiger malen
+                    float boost = 1 / behind, rim = e * (0.25f + 0.75f * light) * (0.45f + white) * 0.34f, lit = sheen * (0.05f + 0.09f * white) + 0.012f;
+                    r = ((glass[i] >> 16 & 255) * 0.62f + cr[x] * (rim + lit)) * boost;
+                    g = ((glass[i] >> 8 & 255) * 0.62f + cg[x] * (rim + lit)) * boost;
+                    b = ((glass[i] & 255) * 0.62f + cb[x] * (rim + lit)) * boost;
+                    alpha = 1;
+                }
+                else
+                {
+                    float k = e * (0.3f + 0.7f * light), hot = Math.Min(1, white * 0.85f) * 255;
+                    float soft = s * strong * (0.55f + 0.45f * light + white * 0.7f);
+                    alpha = Math.Min(1, e + soft * (1 - e));
+                    r = cr[x] * k + (hot - Math.Min(hot, cr[x] * k)) * e * white * 0.8f + cr[x] * soft * (1 - e);
+                    g = cg[x] * k + (hot - Math.Min(hot, cg[x] * k)) * e * white * 0.8f + cg[x] * soft * (1 - e);
+                    b = cb[x] * k + (hot - Math.Min(hot, cb[x] * k)) * e * white * 0.8f + cb[x] * soft * (1 - e);
+                }
+                int aa = (int)(alpha * 255);
+                pixels[i] = aa << 24 | Limit(r, aa) << 16 | Limit(g, aa) << 8 | Limit(b, aa);
+            }
+        }
+    }
+
+    static int Limit(float v, int max) { return v <= 0 ? 0 : v >= max ? max : (int)v; }
 
     void Present(Bitmap b, int x, int y)
     {
@@ -481,7 +610,6 @@ class Glow : Form
         Win.ReleaseDC(IntPtr.Zero, screen);
     }
 }
-
 class SettingsForm : Form
 {
     static readonly Color Back = Color.FromArgb(11, 11, 18), Card = Color.FromArgb(26, 26, 38), Mute = Color.FromArgb(164, 162, 180);
